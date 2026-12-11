@@ -1,4 +1,10 @@
-name: Build and deploy
+# Builds the site and publishes it for Hostinger web hosting.
+#
+# Hostinger web hosting serves files as they are: it runs no build step and no Python. So this
+# workflow runs build.py and commits the result (the contents of dist/, .htaccess included) to the
+# `hostinger` branch. hPanel -> Advanced -> Git is connected to that branch and deploys it to
+# public_html on every push. Nothing else ever needs to be uploaded by hand.
+name: Build and deploy (Hostinger)
 
 on:
   push:
@@ -6,58 +12,56 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
-  packages: write
+  contents: write
+
+concurrency:
+  group: deploy-hostinger
+  cancel-in-progress: false
 
 jobs:
   deploy:
     runs-on: ubuntu-latest
     env:
-      # The VPS step runs only once the VPS_HOST and VPS_SSH_KEY secrets exist; until then the
-      # workflow just builds and publishes the image to GHCR.
-      VPS_HOST: ${{ secrets.VPS_HOST }}
+      BRANCH: hostinger
     steps:
       - uses: actions/checkout@v4
 
-      - name: Image name (GHCR requires lowercase)
-        run: echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/otorithm-web" >> "$GITHUB_ENV"
-
-      - uses: docker/setup-buildx-action@v3
-
-      - uses: docker/login-action@v3
+      - uses: actions/setup-python@v5
         with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
+          python-version: '3.12'
 
-      - uses: docker/build-push-action@v6
-        with:
-          context: .
-          push: true
-          tags: |
-            ${{ env.IMAGE }}:latest
-            ${{ env.IMAGE }}:${{ github.sha }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+      - name: Build the static site
+        run: python3 build.py
 
-      - name: Deploy on VPS
-        if: env.VPS_HOST != ''
-        uses: appleboy/ssh-action@v1
-        with:
-          host: ${{ secrets.VPS_HOST }}
-          username: deploy
-          key: ${{ secrets.VPS_SSH_KEY }}
-          script: |
-            cd /opt/otorithm-web
-            docker compose pull otorithm-web
-            docker compose up -d otorithm-web
-            docker image prune -f
+      - name: Publish the build to the hostinger branch
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if git ls-remote --exit-code --heads origin "$BRANCH" > /dev/null; then
+            git fetch --depth 1 origin "$BRANCH"
+            git worktree add --detach publish FETCH_HEAD
+          else
+            # First run: start the branch with no history from main
+            git worktree add --detach publish HEAD
+            git -C publish checkout --orphan "$BRANCH"
+            git -C publish rm -rq --cached .
+            git -C publish clean -fdxq
+          fi
+          rsync -a --delete --exclude .git dist/ publish/
+          cd publish
+          git add -A
+          if git diff --cached --quiet; then
+            echo "The built site has not changed; nothing to publish."
+            exit 0
+          fi
+          git commit -q -m "Site build from ${GITHUB_SHA::7} (${GITHUB_EVENT_NAME})"
+          git push origin "HEAD:refs/heads/$BRANCH"
+          echo "Published $(git rev-parse --short HEAD) to $BRANCH; Hostinger deploys it to public_html."
 
       # Bing, Yandex and other IndexNow engines recrawl changed pages within minutes
       # (Bing also feeds ChatGPT search and Copilot). Google reads the sitemap instead.
       - name: Submit changed pages to IndexNow
-        if: env.VPS_HOST != ''
         continue-on-error: true
         run: |
-          sleep 30
+          sleep 120   # time for Hostinger to pull the new build
           python3 tools/indexnow.py
